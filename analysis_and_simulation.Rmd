@@ -1,0 +1,449 @@
+---
+title: "523 R code_all"
+author: "Wulan Bao & Jingwei Yu"
+date: "2026-12-09"
+output: html_document
+---
+# 1. Initial Data Analysis
+```{r setup, message=FALSE, warning=FALSE}
+# ---------------- 0. Setup ----------------
+library(fixest)                                   # fast fixed-effects OLS / 2SLS with clustered SEs
+setFixest_notes(FALSE)                            # suppress notes about dropped NA / singleton obs
+set.seed(523)                                     # make randomization inference reproducible
+
+rd   <- function(f) read.csv(f, na.strings = "")  # reader that turns empty cells into NA
+dat  <- rd("student/student_data.csv")                    # student x module x week (1,260 rows)
+base <- rd("student/student_baseline.csv")                # student-level baseline + exit survey (315 rows)
+ses  <- rd("student/student_sessions.csv")                # student x event (4,410 rows)
+pil  <- rd("student/student_pilot.csv")                   # summer pilot, 10 students x 2 modules
+
+bvars <- c("age", "female", "international", "undergrad_econ_major",   # baseline covariates
+           "prior_r_experience", "prior_ai_use_freq", "core_econometrics_gpa",
+           "motivation_survey", "weekly_work_hours")
+an <- merge(dat, base[, c("student_id", bvars)], by = "student_id")   # add baseline vars to main table
+
+for (v in c("part1", "part2", "part3")) {                               # standardize each test part
+  key <- paste(an$module, an$week)                                       # module x week cell
+  ref <- an$group == "main" & an$z_ai == 0 & an$score_observed == 1      # reference = observed non-AI main rows
+  mu  <- tapply(an[[v]][ref], key[ref], mean)                            # reference mean per cell
+  s   <- tapply(an[[v]][ref], key[ref], sd)                              # reference SD per cell
+  an[[paste0(v, "_std")]] <- as.numeric((an[[v]] - mu[key]) / s[key])    # same rule as total_std; as.numeric drops array class
+}
+
+main <- subset(an, group == "main")               # 300 randomized students only
+m6   <- subset(main, week == 6)                   # week-6 unaided test (600 rows)
+m14  <- subset(main, week == 14)                  # week-14 retention test (600 rows)
+stu  <- subset(base, group == "main")             # student-level table, main students
+stu$ai_A <- as.numeric(stu$ai_module == "A")      # 1 if the student's AI module is A
+
+fml_main <- total_std ~ z_ai + pretest | student_id + cohort_id^module  # baseline specification
+```
+
+```{r part1}
+# ============ PART 1. Empirical strategy and results ============
+
+## 1.1 ITT (main estimand) and 2SLS (secondary estimand)
+itt6  <- feols(fml_main, data = m6,  cluster = ~cohort_id)   # ITT, week 6 (primary estimand)
+itt14 <- feols(fml_main, data = m14, cluster = ~cohort_id)   # ITT, week 14 (retention estimand)
+iv6   <- feols(total_std ~ pretest | student_id + cohort_id^module | ai_minutes_10 ~ z_ai,
+               data = m6,  cluster = ~cohort_id)              # 2SLS: effect per 10 min of use, week 6
+iv14  <- feols(total_std ~ pretest | student_id + cohort_id^module | ai_minutes_10 ~ z_ai,
+               data = m14, cluster = ~cohort_id)              # 2SLS, week 14
+etable(itt6, itt14, iv6, iv14,                                # Table 1: main results
+       headers = c("ITT wk6", "ITT wk14", "2SLS wk6", "2SLS wk14"))
+# Note: fixest clustered SEs use t(G-1) critical values by default (G = 30 cohorts)
+
+## 1.2 Figure 1: ITT estimates with 95% CIs
+est <- c(coef(itt6)["z_ai"], coef(itt14)["z_ai"])             # ITT point estimates, weeks 6 and 14
+ci  <- rbind(as.numeric(confint(itt6)["z_ai", ]),             # 95% CI week 6 (clustered, t(G-1))
+             as.numeric(confint(itt14)["z_ai", ]))            # 95% CI week 14
+par(mar = c(5, 6, 2, 1))                                      # leave room for y-axis labels
+plot(est, 2:1, xlim = c(-0.1, 0.7), ylim = c(0.5, 2.5), yaxt = "n", pch = 19, cex = 1.4,
+     xlab = "ITT effect on standardized unaided score (SD)", ylab = "")  # point estimates
+segments(ci[, 1], 2:1, ci[, 2], 2:1, lwd = 2)                 # confidence-interval bars
+axis(2, at = 2:1, labels = c("Week 6", "Week 14"), las = 1)   # label the two test weeks
+abline(v = 0, lty = 2, col = "gray40")                        # reference line at zero effect
+
+## 1.3 ITT in raw test points (for interpreting magnitude)
+etable(feols(total_raw ~ z_ai + pretest | student_id + cohort_id^module, data = m6,  cluster = ~cohort_id),
+       feols(total_raw ~ z_ai + pretest | student_id + cohort_id^module, data = m14, cluster = ~cohort_id))  # effect in points out of 100
+```
+
+```{r part2}
+# ============ PART 2. Tests of identifying assumptions ============
+
+## 2.1 Balance: student level (which module got AI is random within pairs)
+bal <- feols(c(age, female, international, undergrad_econ_major, prior_r_experience,
+               prior_ai_use_freq, core_econometrics_gpa, motivation_survey,
+               weekly_work_hours, pretest_A, pretest_B) ~ ai_A | stratum_id,
+             data = stu, cluster = ~cohort_id)                # each covariate on ai_A, within pairs
+etable(bal)                                                   # Table 2: coefficients should be ~0
+
+## 2.2 Balance: module level (pretest of AI module vs non-AI module)
+bal_pre <- feols(pretest ~ z_ai | student_id + cohort_id^module,
+                 data = m6, cluster = ~cohort_id)             # should be ~0
+etable(bal_pre)                                               # print result
+
+## 2.3 First stage: does access raise use?
+etable(iv6, stage = 1)                                        # first stage of the 2SLS (Z -> AI minutes)
+fitstat(iv6, ~ ivwald1)                                       # first-stage Wald F (want >> 10)
+
+## 2.4 Attrition
+miss_test <- function(d) {                                    # d = one week of main data
+  ai  <- d[d$z_ai == 1, c("student_id", "score_observed")]    # AI-module row per student
+  non <- d[d$z_ai == 0, c("student_id", "score_observed")]    # non-AI-module row per student
+  w   <- merge(ai, non, by = "student_id", suffixes = c("_ai", "_non"))  # one row per student
+  a <- sum(w$score_observed_ai == 0 & w$score_observed_non == 1)  # missing only the AI module
+  n <- sum(w$score_observed_ai == 1 & w$score_observed_non == 0)  # missing only the non-AI module
+  data.frame(ai_only_missing = a, nonai_only_missing = n,     # summary counts
+             both_missing  = sum(w$score_observed_ai == 0 & w$score_observed_non == 0),
+             both_observed = sum(w$score_observed_ai == 1 & w$score_observed_non == 1),
+             exact_p = binom.test(a, a + n)$p.value)          # H0: equally likely to miss either module
+}
+rbind(week6 = miss_test(m6), week14 = miss_test(m14))         # Table: missing-score patterns
+
+main$miss <- 1 - main$score_observed                          # 1 if score missing
+
+att_stu <- feols(I(1 - attended_week14) ~ ai_A + age + female + international +
+                   undergrad_econ_major + prior_r_experience + prior_ai_use_freq +
+                   core_econometrics_gpa + motivation_survey + weekly_work_hours +
+                   pretest_A + pretest_B | cohort_id,
+                 data = stu, cluster = ~cohort_id)            # who misses week 14?
+etable(att_stu)                                               # ai_A ~0; baseline traits may matter
+
+## 2.5 Spillover: comparison students vs main students' non-AI module
+sp <- subset(an, z_ai == 0)                                   # non-AI rows: main non-AI + comparison
+sp$comp <- as.numeric(sp$group == "comparison")               # 1 = pure comparison student
+spill <- feols(total_std ~ comp + pretest | cohort_id^module,
+               data = sp, split = ~week, cluster = ~cohort_id) # comp coefficient = spillover estimate
+etable(spill)                                                 # exploratory (only 15 students)
+
+## 2.6 Did students use AI for the non-AI module?
+lrn <- subset(ses, event_type == "learning_session")          # learning sessions only
+oth <- aggregate(other_module_requests ~ student_id, data = lrn, FUN = sum)  # requests about other module, per student
+oth <- subset(oth, student_id %in% stu$student_id)            # keep main students only
+mean(oth$other_module_requests > 0)                           # share who ever asked about non-AI module
+mean(oth$other_module_requests)                               # average number of such requests
+aggregate(cbind(exit_ai_home_nonai, exit_ai_lab_nonai) ~ group, data = base,
+          FUN = function(x) mean(x, na.rm = TRUE), na.action = na.pass)  # self-reported AI use for non-AI module
+
+## 2.7 How AI was used (descriptive only, use is endogenous)
+ai6 <- subset(m6, z_ai == 1)                                  # AI-module rows, week 6
+ai6$sub_share <- with(ai6, ifelse(tutor_requests + substitute_requests > 0,
+                       substitute_requests / (tutor_requests + substitute_requests), NA))  # share of "give me the answer"
+use_desc <- feols(total_std ~ sub_share + pretest | cohort_id^module,
+                  data = ai6, cluster = ~cohort_id)           # correlation, NOT causal
+etable(use_desc)                                              # print result
+
+## 2.8 Part 3 grader agreement
+cor(main$part3_grader1, main$part3_grader2, use = "complete.obs")  # inter-rater correlation, main study
+
+## 2.9 Pilot: are modules equally hard? how correlated are a student's two scores?
+pa <- pil[pil$module == "A", ]; pa <- pa[order(pa$pilot_id), ]     # pilot module A, sorted by id
+pb <- pil[pil$module == "B", ]; pb <- pb[order(pb$pilot_id), ]     # pilot module B, sorted by id
+t.test(pa$total_raw, pb$total_raw, paired = TRUE)                  # difficulty difference A vs B
+cor(pa$total_raw, pb$total_raw)                                    # within-student score correlation
+```
+
+```{r part3-ri}
+# ============ PART 3. Robustness and heterogeneity ============
+## 3.1 Alternative treatment definition: 2SLS with D (iv6, iv14 in Part 1)
+
+## 3.2 Randomization inference (permute AI module within pairs)
+ri_test <- function(d, reps = 1000) {                             # d = one week of main data
+  obs <- coef(feols(fml_main, data = d))["z_ai"]                  # observed ITT estimate
+  prs <- unique(d$stratum_id)                                     # list of randomization pairs
+  sims <- sapply(1:reps, function(r) {                            # repeat reps times
+    flip <- setNames(rbinom(length(prs), 1, 0.5), prs)            # coin flip per pair
+    d$z_p <- ifelse(flip[d$stratum_id] == 1, 1 - d$z_ai, d$z_ai)  # swapping AI module = flipping Z in pair
+    coef(feols(total_std ~ z_p + pretest | student_id + cohort_id^module, data = d))["z_p"]  # placebo beta
+  })
+  c(beta = unname(obs), p_RI = mean(abs(sims) >= abs(obs)))       # two-sided RI p-value
+}
+ri_test(m6)                                                       # RI p-value, week 6
+ri_test(m14)                                                      # RI p-value, week 14
+```
+
+```{r part3}
+## 3.3 Heterogeneity by degree program
+het_split <- feols(fml_main, data = m6, split = ~program, cluster = ~cohort_id)  # separate beta per program
+main$msaae <- as.numeric(main$program == "MSAAE")                 # 1 if MSAAE student
+het_int <- feols(total_std ~ z_ai + z_ai:msaae + pretest | student_id + cohort_id^module,
+                 data = main, split = ~week, cluster = ~cohort_id)  # test difference between programs
+etable(het_split); etable(het_int)                                # Table: heterogeneity
+
+## 3.4 Attrition corrections: IPW and worst/best-case bounds
+ipw_fit <- function(d) {                                          # d = one week of main data
+  ps <- glm(score_observed ~ z_ai + pretest + factor(module) + factor(program) + age + female +
+              international + undergrad_econ_major + prior_r_experience + prior_ai_use_freq +
+              core_econometrics_gpa + motivation_survey + weekly_work_hours,
+            family = binomial, data = d)                          # logit: prob. score observed
+  d$ipw <- 1 / predict(ps, type = "response")                     # inverse-probability weight
+  feols(fml_main, data = d, weights = ~ipw, cluster = ~cohort_id) # weighted ITT (NA scores dropped)
+}
+bound_fit <- function(d, lower = TRUE) {                          # fill missing scores with extremes
+  lo <- ave(d$total_std, d$module, FUN = function(x) min(x, na.rm = TRUE))  # lowest observed score per module
+  hi <- ave(d$total_std, d$module, FUN = function(x) max(x, na.rm = TRUE))  # highest observed score per module
+  y  <- d$total_std                                               # copy outcome
+  m  <- is.na(y)                                                  # missing indicator
+  y[m & d$z_ai == 1] <- if (lower) lo[m & d$z_ai == 1] else hi[m & d$z_ai == 1]  # AI missing: worst/best
+  y[m & d$z_ai == 0] <- if (lower) hi[m & d$z_ai == 0] else lo[m & d$z_ai == 0]  # non-AI missing: opposite
+  d$y_b <- y                                                      # bounded outcome
+  feols(y_b ~ z_ai + pretest | student_id + cohort_id^module, data = d, cluster = ~cohort_id)  # re-estimate
+}
+etable(ipw_fit(m6), bound_fit(m6, TRUE), bound_fit(m6, FALSE),
+       ipw_fit(m14), bound_fit(m14, TRUE), bound_fit(m14, FALSE),
+       headers = c("IPW6", "Lower6", "Upper6", "IPW14", "Lower14", "Upper14"))  # attrition table
+
+## 3.5 Alternative estimation: drop controls / FE, pair FE, drop make-up tests
+rb1 <- feols(total_std ~ z_ai | cohort_id^module, data = m6, cluster = ~cohort_id)              # no student FE, no pretest
+rb2 <- feols(total_std ~ z_ai | student_id + cohort_id^module, data = m6, cluster = ~cohort_id) # no pretest
+rb3 <- feols(total_std ~ z_ai + pretest | student_id + stratum_id^module,
+             data = m6, cluster = ~cohort_id)                                                    # pair x module FE
+rb4 <- feols(fml_main, data = subset(m6,  !(makeup %in% 1)), cluster = ~cohort_id)  # no make-ups, week 6
+rb5 <- feols(fml_main, data = subset(m14, !(makeup %in% 1)), cluster = ~cohort_id)  # no make-ups, week 14
+etable(rb1, rb2, itt6, rb3, rb4, rb5,
+       headers = c("No FE", "No pretest", "Main", "Pair FE", "No makeup 6", "No makeup 14"))  # robustness table
+
+## 3.6 Alternative outcomes: each test part separately (SD units), weeks 6 and 14
+parts <- feols(c(part1_std, part2_std, part3_std) ~ z_ai + pretest | student_id + cohort_id^module,
+               data = main, split = ~week, cluster = ~cohort_id)  # concepts / coding / interpretation, by week
+etable(parts)                                                     # which skill does AI affect, and does it last?
+```
+
+# 2. Parts 5–6: Bias, Variance, and Changes to the DGP
+```{r setup-p56, message=FALSE, warning=FALSE}
+# ================= 0. Setup =================
+library(fixest)                                   # fast fixed-effects OLS / 2SLS with clustered SEs (same as our report)
+setFixest_notes(FALSE)                            # suppress notes about dropped NA / singleton obs
+source("faculty/simulate.R")                      # instructor's simulation functions (provided; writes no files)
+t_crit <- qt(0.975, df = 29)                      # t critical value with G - 1 = 29 df, same as our report (2.045)
+R <- 100                                          # number of repeated draws per design (use 3 first to test timing)
+TW <- c(`6` = "week 6 unaided test", `14` = "week 14 retention test")  # time_window labels in the truth table
+bvars <- c("age", "female", "international", "undergrad_econ_major",  # baseline covariates used by the IPW model
+           "prior_r_experience", "prior_ai_use_freq", "core_econometrics_gpa",
+           "motivation_survey", "weekly_work_hours")
+```
+
+```{r estimators}
+# ================= 1. Our estimators as functions (instructor's Step 1 template, filled with our report code) =================
+
+prep_week <- function(student, wk) {                                    # one week of main-study data from one draw
+  an <- merge(student$student_data,                                     # was: read.csv("student_data.csv")
+              student$student_baseline[, c("student_id", bvars)],       # was: read.csv("student_baseline.csv")
+              by = "student_id")                                        # add baseline covariates
+  subset(an, group == "main" & week == wk)                              # randomized students, this test week
+}
+
+est_itt <- function(d, ipw = FALSE) {                                   # ITT (report Table 1); IPW version = report 3.4
+  if (ipw) {                                                            # inverse probability weighting
+    ps <- suppressWarnings(glm(score_observed ~ z_ai + pretest + factor(module) + factor(program) +
+                                 age + female + international + undergrad_econ_major +
+                                 prior_r_experience + prior_ai_use_freq + core_econometrics_gpa +
+                                 motivation_survey + weekly_work_hours,
+                               family = binomial, data = d))            # logit: probability a score is observed
+    d$w <- 1 / predict(ps, type = "response")                           # weight = 1 / P(score observed)
+  } else {
+    d$w <- 1                                                            # unweighted main estimator
+  }
+  fit <- feols(total_std ~ z_ai + pretest | student_id + cohort_id^module,
+               data = d, weights = ~w, cluster = ~cohort_id)            # student FE + cohort x module FE, cohort-clustered SEs
+  c(est = unname(coef(fit)["z_ai"]), se = unname(se(fit)["z_ai"]))      # ITT coefficient and its SE
+}
+
+est_iv <- function(d) {                                                 # 2SLS (report Table 1, columns 3-4)
+  fit <- feols(total_std ~ pretest | student_id + cohort_id^module | ai_minutes_10 ~ z_ai,
+               data = d, cluster = ~cohort_id)                          # AI minutes (10-min units) instrumented by access
+  c(est = unname(coef(fit)["fit_ai_minutes_10"]),                       # effect per 10 minutes of AI use
+    se  = unname(se(fit)["fit_ai_minutes_10"]))                         # its clustered SE
+}
+
+truth <- function(tr, wk, est_name, who) {                              # pull one truth (SD units) from truth_summary
+  tr$value[tr$outcome == "total_std" & tr$estimand == est_name &        # standardized total score, chosen estimand
+           tr$time_window == TW[as.character(wk)] &                     # chosen test week
+           grepl(paste0("^", who), tr$population)][1]                   # "all enrolled" or "complete-pair" students
+}
+```
+
+# Part 5. Bias and variance
+
+```{r p5-check}
+# ---- 5.1 Check: our function reproduces the report on the released data (instructor's Step 1 check) ----
+pop      <- draw_population(202607)                                     # fixed population: same 300 students in every draw
+released <- simulate_data(202607, population = pop)                     # the released draw (seed 202607)
+rel <- sapply(c(6, 14), function(wk) {                                  # for each test week
+  d <- prep_week(released$student, wk)                                  # released data for this week
+  c(ols = est_itt(d)["est"], ipw = est_itt(d, ipw = TRUE)["est"],       # main ITT and IPW ITT
+    iv = est_iv(d)["est"])                                              # 2SLS per 10 minutes
+})
+colnames(rel) <- c("week 6", "week 14")                                 # label columns
+round(rel, 4)                                                           # should show 0.3813 / 0.1786 (ITT), 0.3832 / 0.1587 (IPW)
+```
+
+```{r p5-truth-rows}
+# ---- 5.2 Which truth row does our estimator target? (answers "which row" and "is the gap large vs. our SE") ----
+tt <- data.frame(                                                       # released-data truths next to our estimates
+  estimate      = c("ITT, week 6", "ITT, week 14", "2SLS, week 6", "2SLS, week 14"),  # row labels
+  ours          = c(rel["ols.est", ], rel["iv.est", ]),                 # our released estimates
+  all_enrolled  = c(truth(released$truth, 6, "ITT", "all enrolled"),  truth(released$truth, 14, "ITT", "all enrolled"),
+                    truth(released$truth, 6, "IV_ratio", "all enrolled"), truth(released$truth, 14, "IV_ratio", "all enrolled")),
+  complete_pair = c(truth(released$truth, 6, "ITT", "complete-pair"), truth(released$truth, 14, "ITT", "complete-pair"),
+                    truth(released$truth, 6, "IV_ratio", "complete-pair"), truth(released$truth, 14, "IV_ratio", "complete-pair")))
+tt$gap <- tt$all_enrolled - tt$complete_pair                            # difference between the two truths
+tt                                                                      # OLS targets complete pairs; IPW targets all enrolled
+```
+
+```{r p5-loop}
+# ---- 5.3 Repeated draws: same 300 students, AI module re-randomized (instructor's Step 2 loop, extended) ----
+res5 <- data.frame()                                                    # empty results table
+for (b in 1:R) {                                                        # loop over draws
+  sim <- simulate_data(202607 + b, population = pop)                    # new random assignment of the AI module
+  for (wk in c(6, 14)) {                                                # both test weeks
+    d  <- prep_week(sim$student, wk)                                    # this draw's data
+    o  <- est_itt(d)                                                    # main OLS estimate
+    w  <- est_itt(d, ipw = TRUE)                                        # IPW estimate (instructor asked to run it in the loop)
+    res5 <- rbind(res5, data.frame(draw = b, week = wk,                 # store one row per draw x week
+      ols = o["est"], ols_se = o["se"], ipw = w["est"], ipw_se = w["se"],
+      truth_cp  = truth(sim$truth, wk, "ITT", "complete-pair"),         # truth our OLS targets
+      truth_all = truth(sim$truth, wk, "ITT", "all enrolled")))         # truth our IPW targets
+  }
+}
+rownames(res5) <- NULL                                                  # clean row names
+```
+
+```{r p5-table}
+# ---- 5.4 Read the results: bias, SEs, coverage, luck (instructor's Step 3) ----
+summ <- function(est, se, tru, released_est) {                          # one estimator vs. the truth it targets
+  err <- est - tru                                                      # error in each draw
+  c("Mean of 100 estimates"     = mean(est),                            # center of the sampling distribution
+    "True value"                = mean(tru),                            # truth it targets
+    "Bias (mean error)"         = mean(err),                            # average error
+    "Bias / simulation error"   = mean(err) / (sd(err) / sqrt(R)),      # |value| > 2 means probably biased
+    "SD of estimates"           = sd(est),                              # real spread across draws
+    "Mean reported SE"          = mean(se),                             # our average SE
+    "Coverage of 95% CI"        = mean(abs(err) <= t_crit * se),        # share of CIs covering the truth (0.91-0.99 is fine)
+    "Percentile of our estimate"= mean(est < released_est))             # luck: where our released estimate falls
+}
+w6 <- subset(res5, week == 6); w14 <- subset(res5, week == 14)          # split by week
+tab5 <- cbind(                                                          # one column per estimator x week
+  "OLS, wk 6"  = summ(w6$ols,  w6$ols_se,  w6$truth_cp,   rel["ols.est", 1]),
+  "OLS, wk 14" = summ(w14$ols, w14$ols_se, w14$truth_cp,  rel["ols.est", 2]),
+  "IPW, wk 6"  = summ(w6$ipw,  w6$ipw_se,  w6$truth_all,  rel["ipw.est", 1]),
+  "IPW, wk 14" = summ(w14$ipw, w14$ipw_se, w14$truth_all, rel["ipw.est", 2]))
+round(tab5, 3)                                                          # Table for the slides
+```
+
+```{r p5-figure, fig.width=12, fig.height=5.7}
+# ---- 5.5 Sampling distributions with truth, mean, and our report ----
+plot_week <- function(wk) {                                             # histogram for one week
+  d   <- subset(res5, week == wk)                                       # this week's draws
+  top <- max(hist(d$ols, breaks = 15, plot = FALSE)$counts)             # tallest bar
+  hist(d$ols, breaks = 15, col = "gray85", border = "white", ylim = c(0, top * 1.1),
+       main = paste("Week", wk, "ITT"), xlab = "ITT estimate (SD)",
+       cex.main = 1.3, cex.lab = 1.2, cex.axis = 1.1)                  # sampling distribution, large text
+  abline(v = mean(d$truth_cp), col = "red", lwd = 2)                    # truth (complete pairs)
+  abline(v = mean(d$ols), lty = 2, lwd = 2)                             # mean of the 100 estimates
+  abline(v = rel["ols.est", paste("week", wk)], col = "blue", lwd = 2) # our released estimate
+}
+draw5 <- function() {                                                   # both weeks + one shared legend
+  par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1), oma = c(0, 0, 2.5, 0)) # top outer margin for the legend
+  plot_week(6); plot_week(14)                                           # the two histograms
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)  # whole figure as canvas
+  plot.new()                                                            # empty overlay
+  legend("top", horiz = TRUE, bty = "n", cex = 1.1, lwd = 3, lty = c(1, 2, 1),
+         col = c("red", "black", "blue"),
+         legend = c("Truth (complete pair)", "Mean of 100 estimates", "Our report"))  # shared legend
+}
+draw5()                                                                 # show in the HTML
+```
+
+```{r p5-lower-bound}
+# ---- 5.6 Our report's lower-bound claim: does non-AI-module AI use change scores in this DGP? ----
+default_params()$spillover_effect                                       # spillover parameter (README Section 8): 0
+subset(released$truth, estimand == "spillover", select = c(outcome, time_window, value))  # true spillover: 0 in both weeks
+```
+
+# Part 6. Changes to the DGP
+
+```{r p6-scenarios}
+# ---- 6.1 Designs we simulate (instructor's "change a copy of default_params()" method) ----
+# We classify all four README Section 8 parameters on the slides; we simulate the two that matter most.
+scen <- list(
+  "Baseline (release)"         = default_params(),                                          # unchanged DGP
+  "spillover_effect = 0.2"     = modifyList(default_params(), list(spillover_effect = 0.2)),     # AI use in non-AI module raises Y(0)
+  "direct_access_effect = 0.2" = modifyList(default_params(), list(direct_access_effect = 0.2))) # access matters beyond minutes used
+```
+
+```{r p6-loop}
+# ---- 6.2 Repeated draws under each design (same loop as Part 5, one population per design) ----
+res6 <- data.frame()                                                    # empty results table
+for (s in names(scen)) {                                                # loop over designs
+  pop_s <- draw_population(202607, scen[[s]])                           # same students; only the changed rule differs
+  for (b in 1:R) {                                                      # loop over draws
+    sim <- simulate_data(202607 + b, params = scen[[s]], population = pop_s)  # new AI assignment under this DGP
+    fd  <- subset(sim$faculty$faculty_data, group == "main")            # faculty file: every potential outcome
+    for (wk in c(6, 14)) {                                              # both test weeks
+      d  <- prep_week(sim$student, wk)                                  # student-visible data
+      it <- est_itt(d); iv <- est_iv(d)                                 # ITT and 2SLS estimates
+      res6 <- rbind(res6, data.frame(design = s, draw = b, week = wk,   # store one row per design x draw x week
+        itt = it["est"], itt_se = it["se"], iv = iv["est"], iv_se = iv["se"],
+        truth_itt  = truth(sim$truth, wk, "ITT", "complete-pair"),      # Y(1) - Y(0): what our OLS estimates
+        truth_noAI = mean(fd$total_std_ai[fd$week == wk] -
+                          fd$total_std_none[fd$week == wk]),            # Y(1) - Y(no AI in either module)
+        truth_iv   = truth(sim$truth, wk, "IV_ratio", "all enrolled"))) # IV ratio: total ITT / total minutes
+    }
+  }
+}
+rownames(res6) <- NULL                                                  # clean row names
+```
+
+```{r p6-table}
+# ---- 6.3 Which estimate becomes biased, and relative to which truth? ----
+use_only <- tapply(subset(res6, design == "Baseline (release)")$truth_iv,
+                   subset(res6, design == "Baseline (release)")$week, mean)  # true effect of 10 min of USE (no direct access effect)
+tab6 <- do.call(rbind, lapply(split(res6, list(res6$design, res6$week)), function(r) {  # one row per design x week
+  e <- r$itt - r$truth_itt                                              # ITT error vs. the ITT truth
+  data.frame(design = r$design[1], week = r$week[1],                    # identifiers
+    itt_mean = mean(r$itt),                                             # mean ITT estimate
+    truth_itt = mean(r$truth_itt),                                      # ITT truth: what the ITT measures
+    truth_vs_noAI = mean(r$truth_noAI),                                 # effect of AI vs. no AI at all
+    itt_bias_ratio = mean(e) / (sd(e) / sqrt(R)),                       # > 2 in absolute value = biased
+    iv_mean = mean(r$iv),                                               # mean 2SLS estimate
+    true_use_effect = use_only[as.character(r$week[1])],                # true effect of 10 min of use
+    iv_coverage = mean(abs(r$iv - use_only[as.character(r$week[1])]) <= t_crit * r$iv_se))  # CI covers use effect?
+}))
+tab6 <- tab6[order(tab6$week, match(tab6$design, names(scen))), ]       # order by week, then design
+rownames(tab6) <- NULL                                                  # clean row names
+cbind(tab6[, 1:2], round(tab6[, -(1:2)], 3))                            # Table for the slides
+```
+
+```{r p6-figure, fig.width=12, fig.height=5.7}
+# ---- 6.4 Figure: week-6 estimates under each design vs. the truths ----
+panel <- function(v, t1, t2, xl, mn) {                                  # dot-and-range plot for one estimator
+  r  <- subset(res6, week == 6); sc <- rev(names(scen)); y <- seq_along(sc)  # week 6; baseline on top
+  m  <- tapply(r[[v]], r$design, mean)[sc]                              # mean estimate
+  lo <- tapply(r[[v]], r$design, quantile, 0.025)[sc]                   # 2.5th percentile of draws
+  hi <- tapply(r[[v]], r$design, quantile, 0.975)[sc]                   # 97.5th percentile of draws
+  a  <- tapply(r[[t1]], r$design, mean)[sc]                             # truth 1
+  b  <- if (is.character(t2)) tapply(r[[t2]], r$design, mean)[sc] else rep(t2, length(sc))  # truth 2
+  plot(m, y, xlim = range(c(lo, hi, a, b)), ylim = c(0.5, length(sc) + 1.7), yaxt = "n",
+       pch = 19, cex = 1.4, xlab = xl, ylab = "", main = mn,
+       cex.main = 1.3, cex.lab = 1.2, cex.axis = 1.1)                   # mean estimates, large text
+  segments(lo, y, hi, y, lwd = 2, col = "gray50")                       # middle 95% of draws
+  points(a, y, pch = 4, col = "red", cex = 2, lwd = 2.5)                # truth 1 (red x)
+  points(b, y, pch = 2, col = "blue", cex = 1.7, lwd = 2.5)             # truth 2 (blue triangle)
+  points(m, y, pch = 19, cex = 1.4)                                     # redraw mean on top
+  axis(2, at = y, labels = short[sc], las = 1, cex.axis = 1.1)          # short design labels
+}
+short <- setNames(c("Baseline", "Spillover = 0.2", "Direct access = 0.2"), names(scen))  # short labels for the plot
+draw6 <- function() {                                                   # both panels
+  par(mfrow = c(1, 2), mar = c(4.5, 10, 3, 1))                          # wide left margin for labels
+  panel("itt", "truth_itt", "truth_noAI", "Week-6 ITT (SD)", "ITT")     # ITT panel
+  legend("topleft", bty = "n", cex = 1, pt.cex = 1.4, pt.lwd = 2, pch = c(19, 4, 2), col = c("black", "red", "blue"),
+         legend = c("Mean estimate", "ITT truth", "AI vs. no AI"))      # red x = ITT truth; blue = AI vs. no AI at all
+  panel("iv", "truth_iv", use_only["6"], "Week-6 2SLS (SD per 10 min)", "2SLS")  # 2SLS panel
+  legend("topleft", bty = "n", cex = 1, pt.cex = 1.4, pt.lwd = 2, pch = c(19, 4, 2), col = c("black", "red", "blue"),
+         legend = c("Mean estimate", "2SLS truth", "Effect of use"))    # red x = 2SLS truth; blue = true effect of use only
+}
+draw6()                                                                 # show in the HTML
+```
